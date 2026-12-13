@@ -8,7 +8,7 @@
 
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap@4.6.2/dist/css/bootstrap.min.css">
+    <link rel="stylesheet" href="{{ asset('css/app.css') }}">
 
     <style>
         :root {
@@ -437,8 +437,8 @@
                 <span class="side-icon">♙</span>Manajemen Pengguna
             </a>
 
-            <a class="side-link {{ request()->routeIs('admin.training.history') ? 'active' : '' }}"
-               href="{{ route('admin.training.history') }}">
+            <a class="side-link {{ request()->routeIs('training.history') ? 'active' : '' }}"
+               href="{{ route('training.history') }}">
                 <span class="side-icon">◷</span>Riwayat Latihan
             </a>
 
@@ -507,8 +507,7 @@
 
 @endauth
 
-<script src="https://code.jquery.com/jquery-3.5.1.slim.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/bootstrap@4.6.2/dist/js/bootstrap.bundle.min.js"></script>
+<script src="{{ asset('js/app.js') }}"></script>
 
 @stack('scripts')
 

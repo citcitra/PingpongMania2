@@ -39,7 +39,6 @@ protected function redirectTo()
 }
 
 
-
     /**
      * Create a new controller instance.
      *

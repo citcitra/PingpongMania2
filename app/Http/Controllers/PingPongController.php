@@ -8,6 +8,7 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\DB;
 use RuntimeException;
+use Throwable;
 use App\WaitingList;
 use App\Mail\WaitingListApprovedMail;
 use Illuminate\Support\Facades\Mail;
@@ -20,7 +21,7 @@ class PingPongController extends Controller
     }
 
     // ==================================================
-    // PEMERIKSAAN HAK AKSES PENGGUNA
+    // PEMERIKSAAN HAK AKSES
     // ==================================================
 
     private function ensureUserCanControl()
@@ -31,12 +32,64 @@ class PingPongController extends Controller
     }
 
     // ==================================================
+    // PENYELESAIAN OTOMATIS SESI YANG KEDALUWARSA
+    // ==================================================
+
+    private function finalizeExpiredSessions($forceSessionId = null)
+    {
+        $now = Carbon::now();
+
+        DB::transaction(function () use ($now, $forceSessionId) {
+
+            $query = TrainingSession::where('status', 'running');
+
+            if ($forceSessionId !== null) {
+                $query->where('id', $forceSessionId);
+            } else {
+                $query->whereNotNull('rental_expires_at')
+                    ->where('rental_expires_at', '<=', $now);
+            }
+
+            $expiredSessions = $query
+                ->lockForUpdate()
+                ->get();
+
+            foreach ($expiredSessions as $session) {
+
+                // Hitung sisa waktu mesin yang benar-benar berjalan.
+                if ($session->machine_started_at) {
+                    $runningSeconds = max(
+                        0,
+                        $session->machine_started_at->diffInSeconds(
+                            $now
+                        )
+                    );
+
+                    $session->duration_seconds =
+                        (int) $session->duration_seconds + $runningSeconds;
+                }
+
+                // Selesaikan sesi sewa.
+                $session->status = 'expired';
+                $session->machine_status = 'stopped';
+                $session->machine_started_at = null;
+                $session->ended_at = $now;
+
+                $session->save();
+            }
+        });
+    }
+
+    // ==================================================
     // DASHBOARD
     // ==================================================
 
     public function dashboard()
     {
         $userId = auth()->id();
+
+        // Selesaikan sesi yang sudah melewati waktu sewa.
+        $this->finalizeExpiredSessions();
 
         $sessions = TrainingSession::where('user_id', $userId)
             ->latest()
@@ -55,19 +108,37 @@ class PingPongController extends Controller
             ->where('status', 'completed')
             ->sum('duration_seconds');
 
+        // Hanya sesi yang belum melewati batas waktu
+        // yang boleh dianggap sebagai sesi aktif.
         $activeSession = TrainingSession::where('status', 'running')
+            ->whereNotNull('rental_expires_at')
+            ->where('rental_expires_at', '>', Carbon::now())
             ->latest()
             ->first();
 
         $slotId = 1;
-
         $slotPenuh = false;
+        $rentalRemainingSeconds = 0;
+        $machineIsRunning = false;
 
-        if (
-            $activeSession &&
-            (int) $activeSession->user_id !== (int) $userId
-        ) {
-            $slotPenuh = true;
+        if ($activeSession) {
+
+            if ((int) $activeSession->user_id !== (int) $userId) {
+                $slotPenuh = true;
+            }
+
+            if ($activeSession->rental_expires_at) {
+                $rentalRemainingSeconds = max(
+                    0,
+                    Carbon::now()->diffInSeconds(
+                        $activeSession->rental_expires_at,
+                        false
+                    )
+                );
+            }
+
+            $machineIsRunning =
+                $activeSession->machine_status === 'running';
         }
 
         return view('pingpong.dashboard', compact(
@@ -77,12 +148,15 @@ class PingPongController extends Controller
             'totalSeconds',
             'activeSession',
             'slotId',
-            'slotPenuh'
+            'slotPenuh',
+            'rentalRemainingSeconds',
+            'machineIsRunning'
         ));
     }
 
     // ==================================================
-    // STOP LATIHAN
+    // STOP MESIN
+    // STOP TIDAK MENGAKHIRI WAKTU SEWA
     // ==================================================
 
     public function stop(RaspberryPiClient $raspberry)
@@ -90,6 +164,9 @@ class PingPongController extends Controller
         $this->ensureUserCanControl();
 
         $userId = auth()->id();
+
+        // Selesaikan sesi yang sudah kedaluwarsa dahulu.
+        $this->finalizeExpiredSessions();
 
         $active = TrainingSession::where('status', 'running')
             ->latest()
@@ -105,71 +182,85 @@ class PingPongController extends Controller
             ], 409);
         }
 
+        // Kirim perintah STOP ke Pico WH.
         try {
             $reply = $raspberry->send([
                 'action' => 'stop',
                 'request_id' => bin2hex(random_bytes(16)),
             ]);
-        } catch (RuntimeException $e) {
+        } catch (Throwable $e) {
             return response()->json([
                 'success' => false,
-                'message' => $e->getMessage()
+                'message' => 'Gagal menghentikan mesin melalui Pico WH: ' .
+                    $e->getMessage()
             ], 502);
         }
 
-        $slotId = 1;
+        if (!$active) {
+            return response()->json([
+                'success' => true,
+                'message' => 'Perintah STOP berhasil dikirim. Tidak ada sesi sewa aktif.',
+                'rental_active' => false,
+                'machine_status' => 'stopped',
+                'device' => $reply
+            ]);
+        }
 
-        if ($active) {
-            $endedAt = Carbon::now();
+        try {
+            DB::transaction(function () use ($active, $userId) {
 
-            $active->ended_at = $endedAt;
+                $session = TrainingSession::where('id', $active->id)
+                    ->where('status', 'running')
+                    ->lockForUpdate()
+                    ->first();
 
-            $active->duration_seconds = max(
-                0,
-                $active->started_at
-                    ? $active->started_at->diffInSeconds($endedAt)
-                    : 0
-            );
-
-            $active->status = 'completed';
-            $active->save();
-
-            // PROSES ANTREAN BERIKUTNYA
-
-            $nextQueue = WaitingList::where('slot_id', $slotId)
-                ->where('status', 'waiting')
-                ->where('position', 1)
-                ->first();
-
-            if ($nextQueue) {
-                $nextQueue->update([
-                    'status' => 'approved',
-                    'position' => 0
-                ]);
-
-                try {
-                    Mail::to($nextQueue->user->email)
-                        ->send(
-                            new WaitingListApprovedMail($nextQueue->user)
-                        );
-                } catch (\Exception $mailException) {
-                    // Kegagalan email tidak membatalkan STOP.
+                if (!$session) {
+                    return;
                 }
 
-                $remainingQueues = WaitingList::where('slot_id', $slotId)
-                    ->where('status', 'waiting')
-                    ->orderBy('position', 'asc')
-                    ->get();
-
-                foreach ($remainingQueues as $queue) {
-                    $queue->decrement('position');
+                if ((int) $session->user_id !== (int) $userId) {
+                    throw new RuntimeException(
+                        'Sesi sedang digunakan pengguna lain.'
+                    );
                 }
-            }
+
+                $stoppedAt = Carbon::now();
+
+                if ($session->machine_started_at) {
+
+                    $runningSeconds = max(
+                        0,
+                        $session->machine_started_at->diffInSeconds(
+                            $stoppedAt
+                        )
+                    );
+
+                    $session->duration_seconds =
+                        (int) $session->duration_seconds + $runningSeconds;
+                }
+
+                // STOP hanya menjeda mesin.
+                // Masa sewa tetap berjalan.
+                $session->machine_status = 'stopped';
+                $session->machine_started_at = null;
+
+                $session->save();
+            });
+
+        } catch (Throwable $e) {
+
+            return response()->json([
+                'success' => false,
+                'message' => 'Mesin sudah menerima STOP, tetapi pencatatan database gagal: ' .
+                    $e->getMessage()
+            ], 500);
         }
 
         return response()->json([
             'success' => true,
-            'message' => 'Latihan berhasil dihentikan.',
+            'message' => 'Mesin dihentikan sementara. Waktu sewa tetap berjalan.',
+            'rental_active' => true,
+            'machine_status' => 'stopped',
             'device' => $reply
         ]);
     }
@@ -180,14 +271,14 @@ class PingPongController extends Controller
 
     public function history(Request $request)
     {
+        // Selesaikan sesi kedaluwarsa sebelum menampilkan riwayat.
+        $this->finalizeExpiredSessions();
+
         $query = TrainingSession::where('user_id', auth()->id())
             ->latest();
 
         if ($request->filled('mode')) {
-            $query->where(
-                'mode',
-                $request->input('mode')
-            );
+            $query->where('mode', $request->input('mode'));
         }
 
         if ($request->filled('date')) {
@@ -204,7 +295,7 @@ class PingPongController extends Controller
     }
 
     // ==================================================
-    // START DAN PERBARUI PENGATURAN
+    // START / RESUME / PERBARUI PENGATURAN
     // ==================================================
 
     public function control(
@@ -213,7 +304,11 @@ class PingPongController extends Controller
     ) {
         $this->ensureUserCanControl();
 
-        // NORMALISASI INPUT
+        $userId = auth()->id();
+
+        // --------------------------------------------------
+        // NORMALISASI MODE DAN ARAH
+        // --------------------------------------------------
 
         $mode = strtolower(trim(
             (string) $request->input('mode')
@@ -235,15 +330,19 @@ class PingPongController extends Controller
             ]);
         }
 
-        // NORMALISASI URUTAN SEQUENCE
+        // --------------------------------------------------
+        // NORMALISASI SEQUENCE
+        // --------------------------------------------------
 
         if ($mode === 'sequence') {
+
             $rawSequence = (string) $request->input(
                 'sequence',
                 ''
             );
 
             $directions = array_map(function ($item) {
+
                 $item = strtolower(trim($item));
 
                 $mapping = [
@@ -258,6 +357,7 @@ class PingPongController extends Controller
                 return isset($mapping[$item])
                     ? $mapping[$item]
                     : $item;
+
             }, explode(',', $rawSequence));
 
             $request->merge([
@@ -265,22 +365,28 @@ class PingPongController extends Controller
             ]);
         }
 
+        // --------------------------------------------------
         // VALIDASI INPUT
+        // --------------------------------------------------
 
         $data = $request->validate([
             'action' => 'required|in:start',
             'mode' => 'required|in:fixed,sequence,random',
             'speed' => 'required|in:low,medium,high',
-            'interval_seconds' => 'required|integer|min:1|max:5',
+            'interval_seconds' => 'required|integer|min:1|max:30',
             'direction' => 'required|in:left,center,right,random,sequence',
             'sequence' => 'nullable|string|max:500',
+            'rental_duration_minutes' => 'nullable|integer|min:1|max:60',
         ]);
+
+        // --------------------------------------------------
+        // VALIDASI MODE
+        // --------------------------------------------------
 
         $sequenceString = null;
 
-        // VALIDASI FIXED MODE
-
         if ($data['mode'] === 'fixed') {
+
             if (!in_array(
                 $data['direction'],
                 ['left', 'center', 'right'],
@@ -291,11 +397,9 @@ class PingPongController extends Controller
                     'message' => 'Arah Fixed Mode tidak valid.'
                 ], 422);
             }
-        }
 
-        // VALIDASI SEQUENCE MODE
+        } elseif ($data['mode'] === 'sequence') {
 
-        elseif ($data['mode'] === 'sequence') {
             if (empty($data['sequence'])) {
                 return response()->json([
                     'success' => false,
@@ -319,6 +423,7 @@ class PingPongController extends Controller
             }
 
             foreach ($directions as $direction) {
+
                 if (!in_array(
                     $direction,
                     ['left', 'center', 'right'],
@@ -332,11 +437,9 @@ class PingPongController extends Controller
             }
 
             $sequenceString = implode(',', $directions);
-        }
 
-        // VALIDASI RANDOM MODE
+        } elseif ($data['mode'] === 'random') {
 
-        elseif ($data['mode'] === 'random') {
             if ($data['direction'] !== 'random') {
                 return response()->json([
                     'success' => false,
@@ -345,9 +448,15 @@ class PingPongController extends Controller
             }
         }
 
-        $userId = auth()->id();
+        // --------------------------------------------------
+        // SELESAIKAN SESI LAMA YANG SUDAH KEDALUWARSA
+        // --------------------------------------------------
 
-        // PERIKSA SESI DATABASE
+        $this->finalizeExpiredSessions();
+
+        // --------------------------------------------------
+        // PERIKSA SESI SEWA GLOBAL
+        // --------------------------------------------------
 
         $globalActive = TrainingSession::where('status', 'running')
             ->latest()
@@ -359,18 +468,91 @@ class PingPongController extends Controller
         ) {
             return response()->json([
                 'success' => false,
-                'message' => 'Mesin sedang digunakan oleh pengguna lain. Silakan tunggu sampai sesi selesai.'
+                'message' => 'Mesin sedang digunakan pengguna lain. Silakan tunggu sampai waktu sewanya selesai.'
             ], 409);
         }
 
+        $isExistingRental = $globalActive !== null;
+
+        $checkTime = Carbon::now();
+
+        // --------------------------------------------------
+        // TENTUKAN DURASI DAN SISA WAKTU SEWA
+        // --------------------------------------------------
+
+        $rentalMinutes = 0;
+        $rentalRemainingSeconds = 0;
+        $rentalSessionNew = !$isExistingRental;
+
+        if (!$isExistingRental) {
+
+            if (
+                empty($data['rental_duration_minutes']) ||
+                (int) $data['rental_duration_minutes'] < 1 ||
+                (int) $data['rental_duration_minutes'] > 60
+            ) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Masukkan durasi sewa antara 1 sampai 60 menit.'
+                ], 422);
+            }
+
+            $rentalMinutes = (int) $data['rental_duration_minutes'];
+
+            $rentalRemainingSeconds = $rentalMinutes * 60;
+
+        } else {
+
+            if (
+                !$globalActive->rental_expires_at ||
+                $globalActive->rental_expires_at->lte($checkTime)
+            ) {
+
+                // Jika timer Pico sudah berakhir tetapi database
+                // belum sempat memperbarui status sesi, paksa
+                // penyelesaian sesi lama.
+                $this->finalizeExpiredSessions($globalActive->id);
+
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Waktu sewa sudah berakhir. Sesi lama telah diselesaikan. Silakan muat ulang dashboard untuk memulai sesi baru.'
+                ], 409);
+            }
+
+            $remaining = $checkTime->diffInSeconds(
+                $globalActive->rental_expires_at,
+                false
+            );
+
+            $rentalRemainingSeconds = max(
+                0,
+                (int) $remaining
+            );
+
+            if ($rentalRemainingSeconds <= 0) {
+                $this->finalizeExpiredSessions($globalActive->id);
+
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Waktu sewa sudah berakhir. Silakan muat ulang dashboard untuk memulai sesi baru.'
+                ], 409);
+            }
+        }
+
+        // --------------------------------------------------
         // PERIKSA STATUS PICO WH
+        // --------------------------------------------------
 
         try {
+
             $deviceStatus = $raspberry->status();
-        } catch (RuntimeException $e) {
+
+        } catch (Throwable $e) {
+
             return response()->json([
                 'success' => false,
-                'message' => 'Gagal memeriksa status Pico WH: ' . $e->getMessage()
+                'message' => 'Gagal memeriksa status Pico WH: ' .
+                    $e->getMessage()
             ], 502);
         }
 
@@ -379,56 +561,140 @@ class PingPongController extends Controller
             strtoupper($deviceStatus['status']) === 'RUNNING'
         );
 
-        if ($deviceRunning && !$globalActive) {
+        $deviceRentalExpired = (
+            isset($deviceStatus['rental_expired']) &&
+            $deviceStatus['rental_expired'] === true
+        );
+
+        // Jika Pico menyatakan timer telah berakhir,
+        // akhiri sesi lama di database.
+        if ($isExistingRental && $deviceRentalExpired) {
+
+            $this->finalizeExpiredSessions($globalActive->id);
+
             return response()->json([
                 'success' => false,
-                'message' => 'Pico WH sedang berjalan tetapi sesi latihan belum tercatat. Tekan STOP terlebih dahulu, kemudian mulai latihan kembali.'
+                'message' => 'Waktu sewa sudah berakhir. Sesi lama telah diselesaikan. Silakan muat ulang dashboard untuk memulai sesi baru.'
             ], 409);
         }
 
-        // TENTUKAN START ATAU CONFIGURE
+        // Pico berjalan tetapi tidak ada sesi di database.
+        // Jangan kirim START kedua kali.
+        if ($deviceRunning && !$globalActive) {
 
-        $isUpdating = $deviceRunning;
+            return response()->json([
+                'success' => false,
+                'message' => 'Pico WH sedang berjalan tetapi sesi sewa belum tercatat. Periksa status mesin terlebih dahulu.'
+            ], 409);
+        }
+
+        // --------------------------------------------------
+        // TENTUKAN START ATAU CONFIGURE
+        // --------------------------------------------------
+
+        if (!$globalActive) {
+            $action = 'start';
+        } elseif ($deviceRunning) {
+            $action = 'configure';
+        } else {
+            $action = 'start';
+        }
+
+        // --------------------------------------------------
+        // SIAPKAN PERINTAH KE PICO WH
+        // --------------------------------------------------
 
         $command = [
-            'action' => $isUpdating
-                ? 'configure'
-                : 'start',
-
+            'action' => $action,
             'request_id' => bin2hex(random_bytes(16)),
 
             'mode' => $data['mode'],
-
             'speed' => $data['speed'],
-
-            'interval_seconds' =>
-                (int) $data['interval_seconds'],
-
+            'interval_seconds' => (int) $data['interval_seconds'],
             'direction' => $data['direction'],
-
             'sequence' => $sequenceString,
+
+            'rental_remaining_seconds' =>
+                (int) $rentalRemainingSeconds,
+
+            'rental_session_new' => $rentalSessionNew,
         ];
 
-        // KIRIM PENGATURAN KE PICO WH
+        // --------------------------------------------------
+        // KIRIM PERINTAH KE PICO WH
+        // --------------------------------------------------
 
         try {
+
             $deviceReply = $raspberry->send($command);
-        } catch (RuntimeException $e) {
+
+        } catch (Throwable $e) {
+
+            $stopAttempted = false;
+            $stopError = null;
+
+            if ($action === 'start') {
+
+                try {
+
+                    $raspberry->send([
+                        'action' => 'stop',
+                        'request_id' => bin2hex(random_bytes(16)),
+                    ]);
+
+                    $stopAttempted = true;
+
+                } catch (Throwable $stopException) {
+
+                    $stopError = $stopException->getMessage();
+                }
+            }
+
             return response()->json([
                 'success' => false,
-                'message' => 'Gagal mengirim pengaturan ke Pico WH: ' . $e->getMessage()
+                'message' => 'Komunikasi dengan Pico WH gagal: ' .
+                    $e->getMessage() .
+                    ($stopAttempted
+                        ? ' Perintah STOP pengaman berhasil dikirim.'
+                        : ' Status mesin perlu diperiksa melalui Pico WH.' .
+                            ($stopError ? ' Detail STOP: ' . $stopError : '')
+                    ),
+                'safety_stop_attempted' => $stopAttempted,
             ], 502);
         }
 
-        // SIMPAN ATAU PERBARUI SESI LATIHAN
+        $commandSucceededAt = Carbon::now();
+
+        // --------------------------------------------------
+        // HITUNG WAKTU KEDALUWARSA SEWA
+        // --------------------------------------------------
+
+        if (!$isExistingRental) {
+
+            $rentalExpiresAt = $commandSucceededAt
+                ->copy()
+                ->addMinutes($rentalMinutes);
+
+        } else {
+
+            $rentalExpiresAt = $globalActive->rental_expires_at;
+        }
+
+        // --------------------------------------------------
+        // SIMPAN / PERBARUI SESI SEWA
+        // --------------------------------------------------
 
         try {
+
             DB::transaction(function () use (
                 $userId,
                 $data,
                 $sequenceString,
-                $isUpdating
+                $action,
+                $commandSucceededAt,
+                $rentalMinutes
             ) {
+
                 $active = TrainingSession::where('status', 'running')
                     ->latest()
                     ->lockForUpdate()
@@ -443,73 +709,120 @@ class PingPongController extends Controller
                     );
                 }
 
-                if ($isUpdating) {
-                    if (!$active) {
+                if ($active) {
+
+                    if (
+                        !$active->rental_expires_at ||
+                        $active->rental_expires_at->lte($commandSucceededAt)
+                    ) {
                         throw new RuntimeException(
-                            'Sesi latihan aktif tidak ditemukan.'
+                            'Waktu sewa sudah habis. Sesi tidak dapat dilanjutkan.'
                         );
                     }
 
                     $active->mode = $data['mode'];
                     $active->speed = $data['speed'];
-
                     $active->interval_seconds =
                         (int) $data['interval_seconds'];
-
                     $active->direction = $data['direction'];
                     $active->sequence = $sequenceString;
 
-                    $active->save();
-                } else {
-                    if ($active) {
-                        $endedAt = Carbon::now();
-
-                        $active->ended_at = $endedAt;
-
-                        $active->duration_seconds = max(
-                            0,
-                            $active->started_at
-                                ? $active->started_at->diffInSeconds($endedAt)
-                                : 0
-                        );
-
-                        $active->status = 'completed';
-                        $active->save();
+                    if (
+                        $action === 'start' ||
+                        !$active->machine_started_at
+                    ) {
+                        $active->machine_started_at =
+                            $commandSucceededAt;
                     }
+
+                    $active->machine_status = 'running';
+                    $active->save();
+
+                } else {
+
+                    $newExpiry = $commandSucceededAt
+                        ->copy()
+                        ->addMinutes($rentalMinutes);
 
                     TrainingSession::create([
                         'user_id' => $userId,
+
                         'mode' => $data['mode'],
                         'speed' => $data['speed'],
-
                         'interval_seconds' =>
                             (int) $data['interval_seconds'],
-
                         'direction' => $data['direction'],
                         'sequence' => $sequenceString,
+
+                        'rental_duration_minutes' => $rentalMinutes,
+                        'rental_expires_at' => $newExpiry,
+
                         'status' => 'running',
-                        'started_at' => Carbon::now(),
+                        'machine_status' => 'running',
+
+                        'started_at' => $commandSucceededAt,
+                        'machine_started_at' => $commandSucceededAt,
+
+                        'duration_seconds' => 0,
                     ]);
                 }
             });
-        } catch (RuntimeException $e) {
+
+        } catch (Throwable $e) {
+
+            $stopAttempted = false;
+            $stopError = null;
+
+            try {
+
+                $raspberry->send([
+                    'action' => 'stop',
+                    'request_id' => bin2hex(random_bytes(16)),
+                ]);
+
+                $stopAttempted = true;
+
+            } catch (Throwable $stopException) {
+
+                $stopError = $stopException->getMessage();
+            }
+
             return response()->json([
                 'success' => false,
-                'message' => $e->getMessage()
-            ], 409);
+                'message' => 'Perintah perangkat berhasil dikirim, tetapi pencatatan sesi gagal. ' .
+                    ($stopAttempted
+                        ? 'Perintah STOP pengaman berhasil dikirim. '
+                        : 'Status mesin harus diperiksa secara langsung. ') .
+                    'Detail: ' . $e->getMessage() .
+                    ($stopError ? ' Detail STOP: ' . $stopError : ''),
+                'safety_stop_attempted' => $stopAttempted,
+            ], 500);
         }
 
+        // --------------------------------------------------
         // RESPONSE
+        // --------------------------------------------------
+
+        if (!$isExistingRental) {
+
+            $message = 'Mesin berhasil dimulai. Waktu sewa mulai dihitung.';
+
+        } elseif ($action === 'start') {
+
+            $message = 'Mesin berhasil dijalankan kembali. Waktu sewa melanjutkan sesi sebelumnya.';
+
+        } else {
+
+            $message = 'Pengaturan berhasil diperbarui. Mesin tetap berjalan.';
+        }
 
         return response()->json([
             'success' => true,
-
-            'message' => $isUpdating
-                ? 'Pengaturan berhasil diperbarui. Latihan tetap berjalan.'
-                : 'Latihan berhasil dimulai.',
-
-            'session_updated' => $isUpdating,
-
+            'message' => $message,
+            'session_updated' => $isExistingRental,
+            'rental_active' => true,
+            'rental_remaining_seconds' => (int) $rentalRemainingSeconds,
+            'rental_expires_at' => $rentalExpiresAt,
             'device' => $deviceReply,
         ]);
     }

@@ -1,4 +1,3 @@
-
 <?php
 
 use Illuminate\Support\Facades\Auth;
@@ -25,7 +24,6 @@ Route::get('/home', function () {
 |--------------------------------------------------------------------------
 | Route khusus USER
 |--------------------------------------------------------------------------
-| Hanya pengguna biasa yang dapat mengakses dashboard dan kontrol mesin.
 */
 
 Route::middleware(['auth', 'user'])->group(function () {
@@ -33,9 +31,17 @@ Route::middleware(['auth', 'user'])->group(function () {
     Route::get('/user-dashboard', 'PingPongController@dashboard')
         ->name('user.dashboard');
 
+    Route::get('/riwayat-latihan', 'PingPongController@history')
+        ->name('training.history');
+
     Route::post('/machine/control', 'PingPongController@control')
         ->middleware('throttle:20,1')
         ->name('machine.control');
+
+    // TAMBAH WAKTU SEWA
+    Route::post('/machine/extend-time', 'PingPongController@extendTime')
+        ->middleware('throttle:10,1')
+        ->name('machine.extend-time');
 
     Route::post('/machine/stop', 'PingPongController@stop')
         ->name('machine.stop');
@@ -80,9 +86,6 @@ Route::prefix('admin')->middleware(['auth', 'admin'])->group(function () {
 
     Route::get('/users', 'AdminController@users')
         ->name('admin.users');
-
-    Route::get('/riwayat-latihan', 'PingPongController@history')
-        ->name('training.history');
 
     Route::post('/users/{id}/role', 'AdminController@updateRole')
         ->middleware('super_admin')

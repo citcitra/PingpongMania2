@@ -8,6 +8,7 @@ class RaspberryPiClient
 {
     protected $baseUrl;
     protected $timeout;
+    protected $caCertPath;
 
     public function __construct()
     {
@@ -21,12 +22,24 @@ class RaspberryPiClient
             (int) config('pingpong.request_timeout', 5)
         );
 
+        $this->caCertPath = (string) config('pingpong.ca_cert', '');
+
         if (
             $this->baseUrl === '' ||
-            strpos($this->baseUrl, 'http://') !== 0
+            strpos($this->baseUrl, 'https://') !== 0
         ) {
             throw new RuntimeException(
-                'Alamat Pico WH belum dikonfigurasi dengan benar.'
+                'Alamat Pico WH harus menggunakan HTTPS.'
+            );
+        }
+
+        if (
+            $this->caCertPath === '' ||
+            !is_file($this->caCertPath) ||
+            !is_readable($this->caCertPath)
+        ) {
+            throw new RuntimeException(
+                'File sertifikat CA tidak ditemukan atau tidak dapat dibaca.'
             );
         }
 
@@ -37,12 +50,17 @@ class RaspberryPiClient
         }
     }
 
+    /**
+     * Mengambil status perangkat Pico WH.
+     */
     public function status()
     {
         return $this->request('/status');
     }
 
-    // START wajib membawa seluruh pengaturan latihan.
+    /**
+     * Mengirim perintah START.
+     */
     public function start(array $settings = [])
     {
         $settings['action'] = 'start';
@@ -50,13 +68,19 @@ class RaspberryPiClient
         return $this->send($settings);
     }
 
+    /**
+     * Mengirim perintah STOP.
+     */
     public function stop()
     {
         return $this->send([
-            'action' => 'stop'
+            'action' => 'stop',
         ]);
     }
 
+    /**
+     * Mengirim pengaturan perangkat.
+     */
     public function configure(array $settings)
     {
         $settings['action'] = 'configure';
@@ -64,16 +88,26 @@ class RaspberryPiClient
         return $this->send($settings);
     }
 
+    /**
+     * Mengirim HTTP request ke Pico WH melalui HTTPS.
+     */
     protected function request(
         $endpoint,
         $method = 'GET',
         $payload = null
     ) {
         $url = $this->baseUrl . $endpoint;
+
         $ch = curl_init($url);
 
+        if ($ch === false) {
+            throw new RuntimeException(
+                'Gagal memulai koneksi cURL ke Pico WH.'
+            );
+        }
+
         $headers = [
-            'Accept: application/json'
+            'Accept: application/json',
         ];
 
         $options = [
@@ -82,12 +116,19 @@ class RaspberryPiClient
             CURLOPT_TIMEOUT => $this->timeout,
             CURLOPT_CUSTOMREQUEST => $method,
             CURLOPT_HTTPHEADER => $headers,
+
+            // Validasi sertifikat HTTPS tetap diaktifkan.
+            CURLOPT_SSL_VERIFYPEER => true,
+            CURLOPT_SSL_VERIFYHOST => 2,
+            CURLOPT_CAINFO => $this->caCertPath,
         ];
 
         if ($payload !== null) {
             $json = json_encode($payload);
 
             if ($json === false) {
+                curl_close($ch);
+
                 throw new RuntimeException(
                     'Gagal membuat data JSON untuk Pico WH.'
                 );
@@ -104,10 +145,11 @@ class RaspberryPiClient
 
         if ($body === false) {
             $error = curl_error($ch);
+
             curl_close($ch);
 
             throw new RuntimeException(
-                'Koneksi ke Pico WH gagal: ' . $error
+                'Koneksi HTTPS ke Pico WH gagal: ' . $error
             );
         }
 
@@ -121,7 +163,9 @@ class RaspberryPiClient
         if ($httpStatus < 200 || $httpStatus >= 300) {
             throw new RuntimeException(
                 'Pico WH memberikan HTTP ' .
-                $httpStatus . '. Respons: ' . $body
+                $httpStatus .
+                '. Respons: ' .
+                $body
             );
         }
 
@@ -147,6 +191,9 @@ class RaspberryPiClient
         return $decoded;
     }
 
+    /**
+     * Memvalidasi dan mengirim perintah ke Pico WH.
+     */
     public function send(array $command)
     {
         $action = isset($command['action'])
@@ -155,14 +202,14 @@ class RaspberryPiClient
 
         if (!in_array(
             $action,
-            ['start', 'configure', 'stop']
+            ['start', 'configure', 'stop'],
+            true
         )) {
             throw new RuntimeException(
                 'Perintah Pico WH tidak dikenali.'
             );
         }
 
-        // START dan CONFIGURE membutuhkan pengaturan lengkap.
         if (
             $action === 'start' ||
             $action === 'configure'
@@ -171,7 +218,7 @@ class RaspberryPiClient
                 'mode',
                 'speed',
                 'interval_seconds',
-                'direction'
+                'direction',
             ];
 
             foreach ($required as $field) {
@@ -180,10 +227,25 @@ class RaspberryPiClient
                     $command[$field] === ''
                 ) {
                     throw new RuntimeException(
-                        'Pengaturan ' . $field .
+                        'Pengaturan ' .
+                        $field .
                         ' belum tersedia.'
                     );
                 }
+            }
+
+            if (
+                isset($command['rental_remaining_seconds']) &&
+                (
+                    !is_numeric(
+                        $command['rental_remaining_seconds']
+                    ) ||
+                    (int) $command['rental_remaining_seconds'] <= 0
+                )
+            ) {
+                throw new RuntimeException(
+                    'Sisa waktu sewa harus lebih dari 0 detik.'
+                );
             }
         }
 
